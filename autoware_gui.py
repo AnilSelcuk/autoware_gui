@@ -3,6 +3,7 @@ import sys
 import json
 import subprocess
 import os
+import shlex
 import signal
 from datetime import datetime
 from pathlib import Path
@@ -11,7 +12,8 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QDialog, QLabel, QLineEdit, QTextEdit, QScrollArea,
     QFrame, QMessageBox, QSizePolicy, QComboBox, QStackedWidget,
-    QListWidget, QListWidgetItem, QAbstractItemView, QProgressDialog
+    QListWidget, QListWidgetItem, QAbstractItemView, QProgressDialog,
+    QFileDialog
 )
 from PyQt5.QtCore import Qt, QPoint, QThread, pyqtSignal
 from PyQt5.QtGui import QFont, QCursor
@@ -24,12 +26,12 @@ CONFIG_FILE = Path.home() / ".autoware_gui_buttons.json"
 CMD_TEMPLATES = {
     "planning_sim": (
         "ros2 launch autoware_launch planning_simulator.launch.xml"
-        " map_path:=$HOME/autoware_map/{MAP_FOLDER}/"
+        " map_path:={MAP_PATH}"
         " vehicle_model:=pacifica_vehicle sensor_model:=pacifica_sensor_kit"
     ),
     "autoware": (
         "ros2 launch autoware_launch autoware.launch.xml"
-        " map_path:=$HOME/autoware_map/{MAP_FOLDER}/"
+        " map_path:={MAP_PATH}"
         " vehicle_model:=pacifica_vehicle sensor_model:=pacifica_sensor_kit"
     ),
 }
@@ -57,7 +59,14 @@ def save_buttons(buttons):
 
 
 def build_command(btn_type, map_folder):
-    return CMD_TEMPLATES[btn_type].replace("{MAP_FOLDER}", map_folder)
+    """map_folder is either a bare name (inside ~/autoware_map/) or an
+    absolute / ~-prefixed path picked with the folder browser."""
+    map_folder = map_folder.strip()
+    if map_folder.startswith("/") or map_folder.startswith("~"):
+        map_path = shlex.quote(str(Path(map_folder).expanduser()) + "/")
+    else:
+        map_path = f"$HOME/autoware_map/{map_folder}/"
+    return CMD_TEMPLATES[btn_type].replace("{MAP_PATH}", map_path)
 
 
 def build_bag_command(bag_path, bag_name, topics):
@@ -194,21 +203,71 @@ class TopicSelectionDialog(QDialog):
 # Dialogs
 # ---------------------------------------------------------------------------
 
+MAP_FOLDER_HINT = "Map folder: a name inside ~/autoware_map/, or click Browse… to pick any folder"
+
+
+def default_browse_dir(current=""):
+    """Where the folder picker should start: the current map folder if it
+    exists, else the parent of any already-configured absolute map folder,
+    else ~/autoware_map, else the home directory."""
+    current = (current or "").strip()
+    if current:
+        p = resolve_map_path(current)
+        if p.is_dir():
+            return str(p)
+    try:
+        for b in load_buttons():
+            mf = (b.get("map_folder") or "").strip()
+            if mf.startswith("/") or mf.startswith("~"):
+                parent = Path(mf).expanduser().parent
+                if parent.is_dir():
+                    return str(parent)
+    except Exception:
+        pass
+    default = Path.home() / "autoware_map"
+    return str(default if default.is_dir() else Path.home())
+
+
+class MapFolderInput(QWidget):
+    """Line edit + 'Browse…' button for choosing a map folder."""
+    def __init__(self, text="", placeholder="e.g. mlk_sim_UTM", parent=None):
+        super().__init__(parent)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        self.edit = QLineEdit(text)
+        self.edit.setPlaceholderText(placeholder)
+        row.addWidget(self.edit, stretch=1)
+        self.browse_btn = QPushButton("Browse…")
+        self.browse_btn.setStyleSheet("QPushButton{background:#444;color:#ddd;border:none;border-radius:4px;padding:5px 12px;}QPushButton:hover{background:#666;}")
+        self.browse_btn.clicked.connect(self._browse)
+        row.addWidget(self.browse_btn)
+
+    def _browse(self):
+        folder = QFileDialog.getExistingDirectory(
+            self, "Select map folder", default_browse_dir(self.edit.text()))
+        if folder:
+            self.edit.setText(folder)
+
+    def text(self):
+        return self.edit.text().strip()
+
+    def setText(self, t):
+        self.edit.setText(t)
+
+
 class ChangeMapDialog(QDialog):
-    def __init__(self, parent=None, current_map="", allow_full_path=False):
+    def __init__(self, parent=None, current_map=""):
         super().__init__(parent)
         self.setWindowTitle("Change Map")
-        self.setMinimumWidth(380)
+        self.setMinimumWidth(460)
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
         layout.setContentsMargins(20, 20, 20, 20)
-        if allow_full_path:
-            hint = "Map folder name (inside ~/autoware_map/), or an absolute path:"
-        else:
-            hint = "Map folder  (inside ~/autoware_map/):"
-        layout.addWidget(QLabel(hint))
-        self.map_input = QLineEdit(current_map)
-        self.map_input.setPlaceholderText("e.g. mlk_sim_UTM")
+        hint = QLabel(MAP_FOLDER_HINT)
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        self.map_input = MapFolderInput(current_map)
         layout.addWidget(self.map_input)
         row = QHBoxLayout()
         ok = QPushButton("Apply");  ok.clicked.connect(self.accept)
@@ -262,9 +321,10 @@ class AddButtonDialog(QDialog):
         # Page 1 — planning_sim / autoware
         map_page = QWidget()
         ml = QVBoxLayout(map_page); ml.setContentsMargins(0,0,0,0)
-        ml.addWidget(QLabel("Map folder  (inside ~/autoware_map/):"))
-        self.map_input = QLineEdit()
-        self.map_input.setPlaceholderText("e.g. mlk_sim_UTM")
+        hint = QLabel(MAP_FOLDER_HINT)
+        hint.setWordWrap(True)
+        ml.addWidget(hint)
+        self.map_input = MapFolderInput()
         ml.addWidget(self.map_input)
         self.stack.addWidget(map_page)      # index 1
 
@@ -280,9 +340,10 @@ class AddButtonDialog(QDialog):
         # Page 3 — rough_goal
         goal_page = QWidget()
         gl = QVBoxLayout(goal_page); gl.setContentsMargins(0,0,0,0)
-        gl.addWidget(QLabel("Map folder name (inside ~/autoware_map/), or an absolute path:"))
-        self.goal_map_input = QLineEdit()
-        self.goal_map_input.setPlaceholderText("e.g. mlk_sim_UTM  or  /home/user/cuip_autoware_map/mlk_sim_UTM")
+        goal_hint = QLabel(MAP_FOLDER_HINT)
+        goal_hint.setWordWrap(True)
+        gl.addWidget(goal_hint)
+        self.goal_map_input = MapFolderInput()
         gl.addWidget(self.goal_map_input)
         note = QLabel(
             "Needs a lanelet2_map.osm + map_projector_info.yaml in that folder. "
@@ -617,8 +678,7 @@ class CommandButton(QFrame):
     # ---- map change (planning_sim / autoware / rough_goal) ----
     def _change_map(self):
         btn_type = self._entry.get("type")
-        allow_full_path = (btn_type == "rough_goal")
-        dlg = ChangeMapDialog(self, self._entry.get("map_folder", ""), allow_full_path=allow_full_path)
+        dlg = ChangeMapDialog(self, self._entry.get("map_folder", ""))
         if dlg.exec_() == QDialog.Accepted:
             new_map = dlg.get_map()
             if not new_map:
