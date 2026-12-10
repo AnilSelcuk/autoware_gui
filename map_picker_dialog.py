@@ -11,7 +11,7 @@ from pathlib import Path
 
 from PyQt5.QtCore import Qt, QObject, pyqtSlot, pyqtSignal, QUrl, QThread
 from PyQt5.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTextEdit,
+    QApplication, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTextEdit,
     QLineEdit, QMessageBox
 )
 from PyQt5.QtWebEngineWidgets import QWebEngineView
@@ -126,7 +126,9 @@ class MapPickerDialog(QDialog):
     def __init__(self, parent, map_folder, log_fn=None, publisher=None):
         super().__init__(parent)
         self.setWindowTitle(f"Rough Goal — {Path(map_folder).name}")
-        self.resize(900, 760)
+        # Fit the screen (available geometry is in scaled/logical pixels).
+        avail = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(900, int(avail.width() * 0.9)), min(760, int(avail.height() * 0.9)))
         self._log_fn = log_fn or (lambda msg: None)
         self._geo = MapGeoData(map_folder)
         self._publisher = publisher or RoughGoalPublisher()

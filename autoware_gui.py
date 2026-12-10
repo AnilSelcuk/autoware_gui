@@ -22,6 +22,51 @@ from map_picker_dialog import MapPickerDialog
 from rough_goal_publisher import RoughGoalPublisher
 
 CONFIG_FILE = Path.home() / ".autoware_gui_buttons.json"
+SETTINGS_FILE = Path.home() / ".autoware_gui_settings.json"
+
+# Whole-interface zoom (useful on a TV / 4K screen). Qt reads the scale at
+# start-up, so changing it in the GUI takes effect after a restart.
+SCALE_CHOICES = [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
+UI_SCALE = 1.0
+RESTART_ARGS = []
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, "r") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(settings):
+    with open(SETTINGS_FILE, "w") as f:
+        json.dump(settings, f, indent=2)
+
+
+def resolve_ui_scale(argv):
+    """Scale priority: --scale X (this run only) > saved setting (Display scale
+    selector) > AUTOWARE_GUI_SCALE env > QT_SCALE_FACTOR env > 1.0.
+    Returns (scale, argv_without_--scale)."""
+    args, cli = [argv[0]], None
+    it = iter(argv[1:])
+    for a in it:
+        if a == "--scale":
+            cli = next(it, None)
+        elif a.startswith("--scale="):
+            cli = a.split("=", 1)[1]
+        else:
+            args.append(a)
+    for cand in (cli, load_settings().get("ui_scale"),
+                 os.environ.get("AUTOWARE_GUI_SCALE"), os.environ.get("QT_SCALE_FACTOR")):
+        try:
+            v = float(cand)
+        except (TypeError, ValueError):
+            continue
+        if 0.5 <= v <= 4.0:
+            return v, args
+    return 1.0, args
 
 CMD_TEMPLATES = {
     "planning_sim": (
@@ -36,14 +81,19 @@ CMD_TEMPLATES = {
     ),
 }
 
-STYLE_IDLE_REGULAR   = "QPushButton{background:#3a7bd5;color:white;border:none;border-radius:4px;padding:0 12px;text-align:left;}QPushButton:hover{background:#4a8be5;}QPushButton:pressed{background:#2a6bc5;}"
-STYLE_IDLE_PLANNING  = "QPushButton{background:#7a5fa0;color:white;border:none;border-radius:4px;padding:0 12px;text-align:left;}QPushButton:hover{background:#9a7fc0;}QPushButton:pressed{background:#5a3f80;}"
-STYLE_IDLE_AUTOWARE  = "QPushButton{background:#1a7a6a;color:white;border:none;border-radius:4px;padding:0 12px;text-align:left;}QPushButton:hover{background:#2a9a8a;}QPushButton:pressed{background:#0a5a4a;}"
-STYLE_RUNNING        = "QPushButton{background:#b84040;color:white;border:none;border-radius:4px;padding:0 12px;text-align:left;}QPushButton:hover{background:#d05050;}QPushButton:pressed{background:#903030;}"
-STYLE_ROUGH_GOAL_BTN = "QPushButton{background:#c23fae;color:white;border:none;border-radius:4px;padding:0 12px;text-align:left;}QPushButton:hover{background:#d24fbe;}QPushButton:pressed{background:#a22f8e;}"
+_PILL = "border:none;border-radius:16px;padding:0 18px;font-weight:600;"
+STYLE_IDLE_REGULAR   = f"QPushButton{{background:#3a7bd5;color:white;{_PILL}}}QPushButton:hover{{background:#4a8be5;}}"
+STYLE_IDLE_PLANNING  = f"QPushButton{{background:#7a5fa0;color:white;{_PILL}}}QPushButton:hover{{background:#9a7fc0;}}"
+STYLE_IDLE_AUTOWARE  = f"QPushButton{{background:#1a7a6a;color:white;{_PILL}}}QPushButton:hover{{background:#2a9a8a;}}"
+STYLE_RUNNING        = f"QPushButton{{background:#b84040;color:white;{_PILL}}}QPushButton:hover{{background:#d05050;}}"
+STYLE_ROUGH_GOAL_BTN = f"QPushButton{{background:#c23fae;color:white;{_PILL}}}QPushButton:hover{{background:#d24fbe;}}"
 
 IDLE_STYLES   = {"regular": STYLE_IDLE_REGULAR, "planning_sim": STYLE_IDLE_PLANNING, "autoware": STYLE_IDLE_AUTOWARE}
-BORDER_COLORS = {"regular": "#444", "planning_sim": "#7a5fa0", "autoware": "#1a7a6a", "record_bag": "#b07820", "rough_goal": "#c23fae"}
+ACCENT_COLORS = {"regular": "#3a7bd5", "planning_sim": "#9a6fd0", "autoware": "#1fae98", "record_bag": "#e0902a", "rough_goal": "#c23fae"}
+BORDER_COLORS = ACCENT_COLORS
+TYPE_ICONS    = {"regular": "⚙", "planning_sim": "🗺", "autoware": "🛣", "record_bag": "⏺", "rough_goal": "⚑"}
+TYPE_LABELS   = {"regular": "REGULAR LAUNCH", "planning_sim": "PLANNING SIMULATOR", "autoware": "AUTOWARE",
+                 "record_bag": "BAG RECORDER", "rough_goal": "ROUGH GOAL MAP"}
 
 
 def load_buttons():
@@ -440,14 +490,18 @@ class CommandButton(QFrame):
 
         btn_type = entry.get("type", "regular")
         self._idle_style = IDLE_STYLES.get(btn_type, STYLE_IDLE_REGULAR)
-        border           = BORDER_COLORS.get(btn_type, "#444")
+        accent           = ACCENT_COLORS.get(btn_type, "#444")
 
         self.setFrameShape(QFrame.StyledPanel)
-        self.setStyleSheet(f"QFrame{{border:1px solid {border};border-radius:6px;background:#2b2b2b;padding:4px;}}")
+        self.setObjectName("card")
+        self.setStyleSheet(
+            f"QFrame#card{{border:1px solid #3a3a3a;border-left:4px solid {accent};"
+            f"border-radius:10px;background:#262626;padding:2px;}}"
+        )
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(4, 6, 8, 6)
-        outer.setSpacing(4)
+        outer.setContentsMargins(10, 10, 12, 10)
+        outer.setSpacing(8)
 
         if btn_type == "record_bag":
             self._build_record_bag_ui(outer, on_edit, on_delete)
@@ -456,85 +510,103 @@ class CommandButton(QFrame):
         else:
             self._build_standard_ui(outer, btn_type, on_edit, on_delete)
 
+    # ---- shared helpers ----
+    def _make_badge(self, btn_type):
+        accent = ACCENT_COLORS.get(btn_type, "#444")
+        badge = QLabel(TYPE_ICONS.get(btn_type, "⚙"))
+        badge.setFixedSize(40, 40)
+        badge.setAlignment(Qt.AlignCenter)
+        badge.setStyleSheet(f"QLabel{{background:{accent};color:white;border-radius:20px;font-size:17px;}}")
+        return badge
+
+    def _make_chip(self, text):
+        chip = QLabel(text)
+        chip.setStyleSheet("QLabel{background:#3a3a3a;color:#ccc;font-size:10px;border-radius:9px;padding:3px 10px;}")
+        return chip
+
+    def _make_icon_btn(self, icon, tip, slot):
+        b = QPushButton(icon)
+        b.setFixedSize(26, 26)
+        b.setToolTip(tip)
+        b.setStyleSheet("QPushButton{background:#3a3a3a;color:#ccc;border:none;border-radius:13px;font-size:10px;}QPushButton:hover{background:#555;}")
+        b.clicked.connect(slot)
+        return b
+
+    def _make_title(self, btn_type):
+        box = QVBoxLayout(); box.setSpacing(0)
+        name = QLabel(self._entry["name"])
+        name.setFont(QFont("Sans", 11, QFont.Bold))
+        name.setStyleSheet("color:#f0f0f0;")
+        box.addWidget(name)
+        sub = QLabel(TYPE_LABELS.get(btn_type, "LAUNCH"))
+        sub.setStyleSheet(f"color:{ACCENT_COLORS.get(btn_type, '#888')};font-size:9px;font-weight:600;letter-spacing:1px;")
+        box.addWidget(sub)
+        return box
+
+    def _chip_row(self, outer):
+        row = QHBoxLayout(); row.setSpacing(6)
+        row.addSpacing(50)
+        outer.addLayout(row)
+        return row
+
     # ---- standard (regular / planning_sim / autoware) ----
     def _build_standard_ui(self, outer, btn_type, on_edit, on_delete):
         entry = self._entry
-        top_row = QHBoxLayout(); top_row.setSpacing(6)
-
+        top_row = QHBoxLayout(); top_row.setSpacing(10)
         self.handle = DragHandle()
         top_row.addWidget(self.handle)
+        top_row.addWidget(self._make_badge(btn_type))
+        top_row.addLayout(self._make_title(btn_type))
+        top_row.addStretch()
 
-        self.run_btn = QPushButton(entry["name"])
-        self.run_btn.setFont(QFont("Monospace", 10))
-        self.run_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.run_btn.setFixedHeight(36)
+        self.run_btn = QPushButton("▶  Run")
+        self.run_btn.setFixedHeight(32)
+        self.run_btn.setMinimumWidth(90)
         self.run_btn.setStyleSheet(self._idle_style)
         self.run_btn.clicked.connect(self._toggle)
         top_row.addWidget(self.run_btn)
-
         self._add_edit_delete(top_row, on_edit, on_delete)
         outer.addLayout(top_row)
 
         if btn_type == "regular":
-            ws_row = QHBoxLayout(); ws_row.setSpacing(6)
-            ws_row.addSpacing(22)
+            row = self._chip_row(outer)
             ws = entry.get("workspace", "")
-            self.ws_label = QLabel(f"Workspace:  {ws if ws else '—'}")
-            self.ws_label.setStyleSheet("color:#aaa;font-size:10px;")
-            ws_row.addWidget(self.ws_label)
-            ws_row.addStretch()
-            cw = QPushButton("Change Workspace")
-            cw.setFixedHeight(24)
-            cw.setStyleSheet("QPushButton{background:#444;color:#ddd;border:none;border-radius:4px;padding:0 10px;font-size:10px;}QPushButton:hover{background:#666;}")
-            cw.clicked.connect(self._change_workspace)
-            ws_row.addWidget(cw)
-            outer.addLayout(ws_row)
+            self.ws_label = self._make_chip(f"🗀 {ws if ws else 'no workspace set'}")
+            row.addWidget(self.ws_label)
+            row.addWidget(self._make_icon_btn("✎", "Change Workspace", self._change_workspace))
+            row.addStretch()
 
         if btn_type in ("planning_sim", "autoware"):
-            map_row = QHBoxLayout(); map_row.setSpacing(6)
-            map_row.addSpacing(22)
-            self.map_label = QLabel(f"Map:  {entry.get('map_folder', '—')}")
-            self.map_label.setStyleSheet("color:#aaa;font-size:10px;")
-            map_row.addWidget(self.map_label)
-            map_row.addStretch()
-            cm = QPushButton("Change Map")
-            cm.setFixedHeight(24)
-            cm.setStyleSheet("QPushButton{background:#444;color:#ddd;border:none;border-radius:4px;padding:0 10px;font-size:10px;}QPushButton:hover{background:#666;}")
-            cm.clicked.connect(self._change_map)
-            map_row.addWidget(cm)
-            outer.addLayout(map_row)
+            row = self._chip_row(outer)
+            self.map_label = self._make_chip(f"🗺 {entry.get('map_folder', '—')}")
+            row.addWidget(self.map_label)
+            row.addWidget(self._make_icon_btn("✎", "Change Map", self._change_map))
+            row.addStretch()
 
     # ---- rough goal map picker ----
     def _build_rough_goal_ui(self, outer, on_edit, on_delete):
         entry = self._entry
-        top_row = QHBoxLayout(); top_row.setSpacing(6)
-
+        top_row = QHBoxLayout(); top_row.setSpacing(10)
         self.handle = DragHandle()
         top_row.addWidget(self.handle)
+        top_row.addWidget(self._make_badge("rough_goal"))
+        top_row.addLayout(self._make_title("rough_goal"))
+        top_row.addStretch()
 
-        self.open_map_btn = QPushButton(f"🗺  {entry['name']}")
-        self.open_map_btn.setFont(QFont("Monospace", 10))
-        self.open_map_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.open_map_btn.setFixedHeight(36)
+        self.open_map_btn = QPushButton("🗺  Open Map")
+        self.open_map_btn.setFixedHeight(32)
+        self.open_map_btn.setMinimumWidth(110)
         self.open_map_btn.setStyleSheet(STYLE_ROUGH_GOAL_BTN)
         self.open_map_btn.clicked.connect(self._open_rough_goal_map)
         top_row.addWidget(self.open_map_btn)
-
         self._add_edit_delete(top_row, on_edit, on_delete)
         outer.addLayout(top_row)
 
-        map_row = QHBoxLayout(); map_row.setSpacing(6)
-        map_row.addSpacing(22)
-        self.map_label = QLabel(f"Map:  {entry.get('map_folder', '—')}")
-        self.map_label.setStyleSheet("color:#aaa;font-size:10px;")
-        map_row.addWidget(self.map_label)
-        map_row.addStretch()
-        cm = QPushButton("Change Map")
-        cm.setFixedHeight(24)
-        cm.setStyleSheet("QPushButton{background:#444;color:#ddd;border:none;border-radius:4px;padding:0 10px;font-size:10px;}QPushButton:hover{background:#666;}")
-        cm.clicked.connect(self._change_map)
-        map_row.addWidget(cm)
-        outer.addLayout(map_row)
+        row = self._chip_row(outer)
+        self.map_label = self._make_chip(f"🗺 {entry.get('map_folder', '—')}")
+        row.addWidget(self.map_label)
+        row.addWidget(self._make_icon_btn("✎", "Change Map", self._change_map))
+        row.addStretch()
 
     def _open_rough_goal_map(self):
         if self._is_autoware_running is not None and not self._is_autoware_running():
@@ -559,82 +631,51 @@ class CommandButton(QFrame):
     # ---- record bag ----
     def _build_record_bag_ui(self, outer, on_edit, on_delete):
         entry = self._entry
-
-        # Row 1: handle + label + edit + delete
-        top_row = QHBoxLayout(); top_row.setSpacing(6)
+        top_row = QHBoxLayout(); top_row.setSpacing(10)
         self.handle = DragHandle()
         top_row.addWidget(self.handle)
-
-        title_lbl = QLabel(entry["name"])
-        title_lbl.setFont(QFont("Monospace", 10))
-        title_lbl.setStyleSheet("color:#f0a030; font-weight:bold;")
-        top_row.addWidget(title_lbl, stretch=1)
-
+        top_row.addWidget(self._make_badge("record_bag"))
+        top_row.addLayout(self._make_title("record_bag"))
+        top_row.addStretch()
         self._add_edit_delete(top_row, on_edit, on_delete)
         outer.addLayout(top_row)
 
-        # Row 2: bag path
-        path_row = QHBoxLayout(); path_row.setSpacing(6)
-        path_row.addSpacing(22)
-        self.path_label = QLabel(f"Path:  {entry.get('bag_path', '—')}")
-        self.path_label.setStyleSheet("color:#aaa;font-size:10px;")
-        path_row.addWidget(self.path_label)
-        path_row.addStretch()
-        cp = QPushButton("Change Path")
-        cp.setFixedHeight(24)
-        cp.setStyleSheet("QPushButton{background:#444;color:#ddd;border:none;border-radius:4px;padding:0 10px;font-size:10px;}QPushButton:hover{background:#666;}")
-        cp.clicked.connect(self._change_bag_path)
-        path_row.addWidget(cp)
-        outer.addLayout(path_row)
+        row = self._chip_row(outer)
+        self.path_label = self._make_chip(f"🗀 {entry.get('bag_path', 'no path set')}")
+        row.addWidget(self.path_label)
+        row.addWidget(self._make_icon_btn("✎", "Change Path", self._change_bag_path))
+        self.bag_name_label = self._make_chip(f"🏷 {entry.get('bag_name', '') or 'no name set'}")
+        row.addWidget(self.bag_name_label)
+        row.addWidget(self._make_icon_btn("✎", "Change Name", self._change_bag_name))
+        self.topic_label = self._make_chip(self._topic_summary(entry.get("topics", [])))
+        row.addWidget(self.topic_label)
+        row.addWidget(self._make_icon_btn("☰", "Topic Selection", self._select_topics))
+        row.addStretch()
 
-        # Row 3: bag name
-        name_row = QHBoxLayout(); name_row.setSpacing(6)
-        name_row.addSpacing(22)
-        self.bag_name_label = QLabel(f"Bag name:  {entry.get('bag_name', '—')}")
-        self.bag_name_label.setStyleSheet("color:#aaa;font-size:10px;")
-        name_row.addWidget(self.bag_name_label)
-        name_row.addStretch()
-        cn = QPushButton("Change Name")
-        cn.setFixedHeight(24)
-        cn.setStyleSheet("QPushButton{background:#444;color:#ddd;border:none;border-radius:4px;padding:0 10px;font-size:10px;}QPushButton:hover{background:#666;}")
-        cn.clicked.connect(self._change_bag_name)
-        name_row.addWidget(cn)
-        outer.addLayout(name_row)
+        ctrl = QHBoxLayout(); ctrl.setSpacing(10)
+        ctrl.addSpacing(50)
+        self.rec_dot = QLabel("⏺")
+        self.rec_dot.setFixedSize(28, 28)
+        self.rec_dot.setAlignment(Qt.AlignCenter)
+        self.rec_dot.setStyleSheet("QLabel{background:#3a3a3a;color:#888;border-radius:14px;font-size:13px;}")
+        ctrl.addWidget(self.rec_dot)
+        self.rec_status = QLabel("Idle")
+        self.rec_status.setStyleSheet("color:#999;font-size:10px;")
+        ctrl.addWidget(self.rec_status)
+        ctrl.addStretch()
 
-        # Row 4: topic info + Topic Selection button
-        topic_row = QHBoxLayout(); topic_row.setSpacing(6)
-        topic_row.addSpacing(22)
-        topics = entry.get("topics", [])
-        self.topic_label = QLabel(self._topic_summary(topics))
-        self.topic_label.setStyleSheet("color:#aaa;font-size:10px;")
-        topic_row.addWidget(self.topic_label)
-        topic_row.addStretch()
-        ts = QPushButton("Topic Selection")
-        ts.setFixedHeight(24)
-        ts.setStyleSheet("QPushButton{background:#444;color:#ddd;border:none;border-radius:4px;padding:0 10px;font-size:10px;}QPushButton:hover{background:#666;}")
-        ts.clicked.connect(self._select_topics)
-        topic_row.addWidget(ts)
-        outer.addLayout(topic_row)
-
-        # Row 5: Start / Stop buttons
-        ctrl_row = QHBoxLayout(); ctrl_row.setSpacing(6)
-        ctrl_row.addSpacing(22)
-        ctrl_row.addStretch()
-
-        self.start_btn = QPushButton("▶  Start")
-        self.start_btn.setFixedHeight(30)
-        self.start_btn.setStyleSheet("QPushButton{background:#2a7a2a;color:white;border:none;border-radius:4px;padding:0 16px;font-size:11px;}QPushButton:hover{background:#3a9a3a;}QPushButton:disabled{background:#333;color:#666;}")
+        self.start_btn = QPushButton("●  Start Recording")
+        self.start_btn.setFixedHeight(32)
+        self.start_btn.setStyleSheet("QPushButton{background:#2a7a2a;color:white;border:none;border-radius:16px;padding:0 18px;font-weight:600;font-size:10px;}QPushButton:hover{background:#3a9a3a;}QPushButton:disabled{background:#333;color:#666;}")
         self.start_btn.clicked.connect(self._start)
-        ctrl_row.addWidget(self.start_btn)
-
+        ctrl.addWidget(self.start_btn)
         self.stop_btn = QPushButton("■  Stop")
-        self.stop_btn.setFixedHeight(30)
+        self.stop_btn.setFixedHeight(32)
         self.stop_btn.setEnabled(False)
-        self.stop_btn.setStyleSheet("QPushButton{background:#933;color:white;border:none;border-radius:4px;padding:0 16px;font-size:11px;}QPushButton:hover{background:#b44;}QPushButton:disabled{background:#333;color:#666;}")
+        self.stop_btn.setStyleSheet("QPushButton{background:#933;color:white;border:none;border-radius:16px;padding:0 18px;font-weight:600;font-size:10px;}QPushButton:hover{background:#b44;}QPushButton:disabled{background:#333;color:#666;}")
         self.stop_btn.clicked.connect(self._stop)
-        ctrl_row.addWidget(self.stop_btn)
-
-        outer.addLayout(ctrl_row)
+        ctrl.addWidget(self.stop_btn)
+        outer.addLayout(ctrl)
 
     def _topic_summary(self, topics):
         if not topics:
@@ -672,7 +713,7 @@ class CommandButton(QFrame):
         if dlg.exec_() == QDialog.Accepted:
             ws = inp.text().strip()
             self._entry["workspace"] = ws
-            self.ws_label.setText(f"Workspace:  {ws if ws else '—'}")
+            self.ws_label.setText(f"🗀 {ws if ws else 'no workspace set'}")
             self._on_map_changed()
 
     # ---- map change (planning_sim / autoware / rough_goal) ----
@@ -686,7 +727,7 @@ class CommandButton(QFrame):
             self._entry["map_folder"] = new_map
             if btn_type in ("planning_sim", "autoware"):
                 self._entry["command"] = build_command(btn_type, new_map)
-            self.map_label.setText(f"Map:  {new_map}")
+            self.map_label.setText(f"🗺 {new_map}")
             self._log(f"✓ Map changed to '{new_map}'")
             self._on_map_changed()
 
@@ -710,7 +751,7 @@ class CommandButton(QFrame):
             new_path = inp.text().strip()
             if new_path:
                 self._entry["bag_path"] = new_path
-                self.path_label.setText(f"Path:  {new_path}")
+                self.path_label.setText(f"🗀 {new_path}")
                 self._on_map_changed()
 
     # ---- bag name change ----
@@ -733,7 +774,7 @@ class CommandButton(QFrame):
             new_name = inp.text().strip()
             if new_name:
                 self._entry["bag_name"] = new_name
-                self.bag_name_label.setText(f"Bag name:  {new_name}")
+                self.bag_name_label.setText(f"🏷 {new_name}")
                 self._on_map_changed()
 
     # ---- topic selection ----
@@ -796,7 +837,7 @@ class CommandButton(QFrame):
                 self.start_btn.setEnabled(False)
                 self.stop_btn.setEnabled(True)
             else:
-                self.run_btn.setText(f"■  {name}")
+                self.run_btn.setText("■  Stop")
                 self.run_btn.setStyleSheet(STYLE_RUNNING)
         except Exception as e:
             self._log(f"✗ Error: {e}")
@@ -812,7 +853,7 @@ class CommandButton(QFrame):
                 self.start_btn.setEnabled(True)
                 self.stop_btn.setEnabled(False)
             else:
-                self.run_btn.setText(name)
+                self.run_btn.setText("▶  Run")
                 self.run_btn.setStyleSheet(self._idle_style)
         except Exception as e:
             self._log(f"✗ Error stopping: {e}")
@@ -902,6 +943,10 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("Autoware GUI")
         self.setMinimumSize(700, 560)
+        # Start at a comfortable size, but never larger than the screen
+        # (available geometry is in scaled/logical pixels).
+        avail = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(900, int(avail.width() * 0.95)), min(820, int(avail.height() * 0.92)))
         self.buttons_data       = load_buttons()
         self._button_widgets    = []
         self._rough_goal_publisher = None
@@ -916,7 +961,7 @@ class MainWindow(QMainWindow):
 
         self.setStyleSheet("""
             QMainWindow, QWidget { background:#1e1e1e; color:#ddd; }
-            QLabel { color:#ddd; }
+            QLabel { color:#ddd; background:transparent; }
             QLineEdit, QTextEdit, QComboBox {
                 background:#2b2b2b; color:#eee;
                 border:1px solid #555; border-radius:4px; padding:4px;
@@ -930,6 +975,17 @@ class MainWindow(QMainWindow):
         title.setFont(QFont("Sans", 14, QFont.Bold))
         top.addWidget(title)
         top.addStretch()
+        scale_label = QLabel("Display scale:")
+        scale_label.setStyleSheet("color:#aaa;font-size:10px;")
+        top.addWidget(scale_label)
+        self.scale_combo = QComboBox()
+        self.scale_combo.setToolTip("Zoom the whole interface (e.g. for a TV). Applies after restarting the GUI.")
+        for sc in sorted(set(SCALE_CHOICES + [UI_SCALE])):
+            self.scale_combo.addItem(f"{round(sc * 100)}%", sc)
+        self.scale_combo.setCurrentIndex(self.scale_combo.findData(UI_SCALE))
+        self.scale_combo.activated.connect(self._on_scale_changed)
+        top.addWidget(self.scale_combo)
+        top.addSpacing(8)
         add_btn = QPushButton("+ Add Button")
         add_btn.setFixedHeight(36)
         add_btn.setStyleSheet("QPushButton{background:#2a7a2a;color:white;border:none;border-radius:4px;padding:0 16px;font-size:12px;}QPushButton:hover{background:#3a9a3a;}")
@@ -957,6 +1013,37 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(self.log_area)
 
         self._rebuild_buttons()
+
+    def _on_scale_changed(self, index):
+        new = self.scale_combo.itemData(index)
+        if new is None or abs(new - UI_SCALE) < 1e-6:
+            return
+        settings = load_settings()
+        settings["ui_scale"] = new
+        save_settings(settings)
+        pct = f"{round(new * 100)}%"
+        running = [w._entry["name"] for w in self._button_widgets if w._is_running()]
+        if running:
+            QMessageBox.information(
+                self, "Display scale saved",
+                f"Display scale {pct} is saved and will apply the next time the GUI starts.\n\n"
+                f"Restarting now would stop: {', '.join(running)}.")
+            self._log(f"✓ Display scale set to {pct} — restart the GUI to apply.")
+            return
+        reply = QMessageBox.question(
+            self, "Restart GUI?", f"Restart the GUI now to apply {pct}?",
+            QMessageBox.Yes | QMessageBox.No)
+        if reply == QMessageBox.Yes:
+            self._restart_app()
+        else:
+            self._log(f"✓ Display scale set to {pct} — restart the GUI to apply.")
+
+    def _restart_app(self):
+        for w in self._button_widgets:
+            w.force_stop()
+        if self._rough_goal_publisher is not None:
+            self._rough_goal_publisher.shutdown()
+        os.execv(sys.executable, [sys.executable, os.path.abspath(sys.argv[0])] + RESTART_ARGS)
 
     def _is_autoware_running(self):
         for w in self._button_widgets:
@@ -1056,7 +1143,12 @@ class MainWindow(QMainWindow):
 
 
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
+    UI_SCALE, _args = resolve_ui_scale(sys.argv)
+    RESTART_ARGS = _args[1:]
+    os.environ["QT_SCALE_FACTOR"] = f"{UI_SCALE:g}"   # must be set before QApplication
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+    app = QApplication(_args)
     window = MainWindow()
     window.show()
     sys.exit(app.exec_())
