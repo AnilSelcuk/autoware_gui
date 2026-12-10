@@ -2,8 +2,14 @@
 import sys
 import json
 import subprocess
+import collections
+import fcntl
 import os
+import pty
+import re
 import shlex
+import struct
+import termios
 import signal
 import time
 import uuid
@@ -17,12 +23,13 @@ from PyQt5.QtWidgets import (
     QListWidget, QListWidgetItem, QAbstractItemView, QProgressDialog,
     QFileDialog, QGridLayout
 )
-from PyQt5.QtCore import Qt, QPoint, QThread, QObject, QTimer, pyqtSignal
+from PyQt5.QtCore import Qt, QPoint, QThread, QObject, QSocketNotifier, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont, QCursor
 
 from map_picker_dialog import MapPickerDialog
 from rough_goal_publisher import RoughGoalPublisher
 from log_viewer import LogViewerDialog, new_run_log
+from terminal_view import AnsiStripper, TerminalDialog
 
 CONFIG_FILE = Path.home() / ".autoware_gui_buttons.json"
 SETTINGS_FILE = Path.home() / ".autoware_gui_settings.json"
@@ -197,6 +204,112 @@ def kill_session(sid):
                 pass
         time.sleep(0.15)
     return len(killed)
+
+
+# ---------------------------------------------------------------------------
+# Guards against starting the same thing twice
+# ---------------------------------------------------------------------------
+
+INSTANCE_LOCK_FILE = Path.home() / ".autoware_gui.lock"
+
+
+def acquire_instance_lock():
+    """Only one GUI at a time: two GUIs can each start the same button and
+    produce duplicate nodes. Returns (lock_fd, None) for the first GUI, or
+    (None, pid_of_the_other_gui). The lock is released automatically when the
+    process dies, so it can never go stale."""
+    fd = os.open(INSTANCE_LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        try:
+            other = int(os.read(fd, 32).decode().strip() or 0)
+        except (OSError, ValueError):
+            other = 0
+        os.close(fd)
+        return None, other
+    os.ftruncate(fd, 0)
+    os.write(fd, str(os.getpid()).encode())
+    return fd, None
+
+
+_ROS2_CMD_RE = re.compile(r"ros2\s+(launch|run|bag)\s+(\S+)(?:\s+(\S+))?")
+
+
+def command_signature(cmd):
+    """Substrings that identify the ROS 2 command inside a button's shell
+    command in a process list, or [] if it has none (nothing to compare)."""
+    m = None
+    for m in _ROS2_CMD_RE.finditer(cmd):       # the last ros2 command is the one that matters
+        pass
+    if m is None:
+        return []
+    kind, a, b = m.groups()
+    if kind == "launch" and b:
+        return [f"ros2 launch {a} {b}"]
+    if kind == "run" and b:
+        return [f"ros2 run {a} {b}", f"/lib/{a}/{b}"]
+    if kind == "bag":
+        return [f"ros2 bag {a}"]
+    return []
+
+
+def _proc_age(pid):
+    """Human-readable time since the process started."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            st = f.read()
+        ticks = int(st[st.rindex(")") + 2:].split()[19])
+        with open("/proc/stat") as f:
+            btime = next(int(l.split()[1]) for l in f if l.startswith("btime"))
+        secs = max(0, int(time.time() - (btime + ticks / os.sysconf("SC_CLK_TCK"))))
+    except (OSError, ValueError, StopIteration, IndexError):
+        return "?"
+    h, rem = divmod(secs, 3600)
+    return f"{h}h {rem // 60:02d}m" if h else f"{rem // 60}m {rem % 60:02d}s"
+
+
+def find_running_duplicates(cmd):
+    """Processes that look like `cmd` is already running (started by another
+    button, a terminal, a leftover from an old session...). Returns a list of
+    (pid, age, command line) for the top-level matches."""
+    needles = command_signature(cmd)
+    if not needles:
+        return []
+    me, table, hits = os.getpid(), _proc_table(), {}
+    for pid, (ppid, _, _, st) in table.items():
+        if pid == me or st == "Z":
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                line = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+        except OSError:
+            continue
+        if any(n in line for n in needles):
+            hits[pid] = (ppid, line)
+    roots = [pid for pid, (ppid, _) in hits.items() if ppid not in hits]     # drop children of a match
+    return [(pid, _proc_age(pid), hits[pid][1]) for pid in sorted(roots)]
+
+
+class NodeListWorker(QThread):
+    """Runs `ros2 node list` off the GUI thread and reports node names that
+    appear more than once (the same node running twice)."""
+    result = pyqtSignal(list)
+
+    def run(self):
+        try:
+            out = subprocess.run(["bash", "-c", "ros2 node list"], capture_output=True,
+                                 text=True, timeout=20).stdout
+        except Exception:
+            self.result.emit([])
+            return
+        names = [l.strip() for l in out.splitlines() if l.strip().startswith("/")]
+        counts = collections.Counter(names)
+        self.result.emit(sorted((n, c) for n, c in counts.items() if c > 1))
+
+
+# Seconds after a start at which the node graph is checked for duplicate names
+DUP_CHECK_DELAYS_MS = (12000, 40000)
 
 
 def resolve_map_path(map_folder):
@@ -550,12 +663,26 @@ class DragHandle(QLabel):
 # ---------------------------------------------------------------------------
 
 LOG_CAP_BYTES = 64 * 1024 * 1024
+HISTORY_CAP = 2 * 1024 * 1024        # raw terminal output kept in memory for the Terminal window
+TERM_COLS, TERM_ROWS = 200, 50
+
+
+def _pty_child_setup():
+    """Runs in the child between fork and exec (Popen already did setsid and
+    wired the pty to stdin/stdout/stderr): make the pty the controlling
+    terminal, and ignore SIGHUP so that a crashing GUI does not take the
+    program (e.g. Autoware) down with it."""
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
 
 class ProcessRunner(QObject):
-    """Runs one button's command in its own session and keeps tracking it until
-    every process of that session is gone (not just the starting shell)."""
+    """Runs one button's command on a hidden pseudo-terminal, in its own session,
+    and keeps tracking it until every process of that session is gone (not just
+    the starting shell). The terminal can be shown any time (TerminalDialog)."""
     changed = pyqtSignal()
+    output = pyqtSignal(bytes)           # raw terminal output, for open Terminal windows
+    started = pyqtSignal(str)            # a run began (argument: button name)
 
     def __init__(self, log_fn):
         super().__init__()
@@ -565,6 +692,14 @@ class ProcessRunner(QObject):
         self.stopping = False
         self.name = ""
         self.log_path = None
+        self.run_id = 0
+        self._master = None
+        self._notifier = None
+        self._log_fh = None
+        self._stripper = AnsiStripper()
+        self._hist = collections.deque()
+        self._hist_size = 0
+        self._size = (TERM_COLS, TERM_ROWS)
         self._timer = QTimer(self)
         self._timer.setInterval(700)
         self._timer.timeout.connect(self._poll)
@@ -583,28 +718,120 @@ class ProcessRunner(QObject):
             return True
         return bool(session_members(self.sid))
 
+    # ---- terminal plumbing ----
+    def history_bytes(self):
+        return b"".join(self._hist)
+
+    def send_input(self, data):
+        """Type into the program's terminal (Ctrl+C is b'\\x03')."""
+        if self._master is None:
+            return False
+        try:
+            os.write(self._master, data)
+            return True
+        except OSError:
+            return False
+
+    def resize(self, cols, rows):
+        self._size = (cols, rows)
+        if self._master is not None:
+            self._set_winsize(self._master)
+
+    def _set_winsize(self, fd):
+        cols, rows = self._size
+        try:
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        except OSError:
+            pass
+
+    def _on_readable(self):
+        if self._master is None:
+            return
+        try:
+            data = os.read(self._master, 65536)
+        except BlockingIOError:
+            return
+        except OSError:                  # EIO: every copy of the slave side is closed
+            data = b""
+        if not data:
+            self._close_master()
+            return
+        self._hist.append(data)
+        self._hist_size += len(data)
+        while self._hist_size > HISTORY_CAP and len(self._hist) > 1:
+            self._hist_size -= len(self._hist.popleft())
+        if self._log_fh is not None:
+            try:
+                self._log_fh.write(self._stripper.feed(data).encode("utf-8", "replace"))
+                self._log_fh.flush()
+            except (OSError, ValueError):
+                pass
+        self.output.emit(data)
+
+    def _close_master(self):
+        if self._notifier is not None:
+            self._notifier.setEnabled(False)
+            self._notifier.deleteLater()
+            self._notifier = None
+        if self._master is not None:
+            try:
+                os.close(self._master)
+            except OSError:
+                pass
+            self._master = None
+
+    def _close_log(self):
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except OSError:
+                pass
+            self._log_fh = None
+
+    # ---- lifecycle ----
     def start(self, cmd, name):
         if self.is_active():
             self._log(f"'{name}' is already running")
             return False
         self.name = name
+        master = slave = None
         try:
             self.log_path = new_run_log(name)               # ~/.autoware_gui_logs/<name>/<timestamp>.log
-            with open(self.log_path, "wb") as fh:           # header line
-                fh.write(f"===== {datetime.now():%Y-%m-%d %H:%M:%S}  $ {cmd}\n".encode())
-            with open(self.log_path, "ab") as fh:           # O_APPEND, so truncating the file later is safe
-                self.process = subprocess.Popen(
-                    ["bash", "-c", cmd], stdin=subprocess.DEVNULL,
-                    stdout=fh, stderr=subprocess.STDOUT, preexec_fn=os.setsid)
+            self._log_fh = open(self.log_path, "ab")        # O_APPEND, so truncating it later is safe
+            self._log_fh.write(f"===== {datetime.now():%Y-%m-%d %H:%M:%S}  $ {cmd}\n".encode())
+            self._log_fh.flush()
+            master, slave = pty.openpty()
+            self._set_winsize(master)
+            env = dict(os.environ, TERM="xterm-256color")
+            self.process = subprocess.Popen(
+                ["bash", "-c", cmd], stdin=slave, stdout=slave, stderr=slave, env=env,
+                start_new_session=True, preexec_fn=_pty_child_setup)
         except Exception as e:
+            for fd in (master, slave):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            self._close_log()
             self.process = None
             self._log(f"✗ Error: {e}")
             return False
+        os.close(slave)                                     # the child owns the slave side now
+        os.set_blocking(master, False)
+        self._master = master
+        self._notifier = QSocketNotifier(master, QSocketNotifier.Read, self)
+        self._notifier.activated.connect(self._on_readable)
+        self._hist.clear()
+        self._hist_size = 0
+        self._stripper = AnsiStripper()
+        self.run_id += 1
         self.sid = self.process.pid          # setsid -> pid == session id == process group id
         self.stopping = False
         self._timer.start()
         self._log(f"✓ '{name}' started (PID {self.process.pid}) — output: {self.log_path}")
         self.changed.emit()
+        self.started.emit(name)
         return True
 
     def stop(self):
@@ -648,6 +875,8 @@ class ProcessRunner(QObject):
     def shutdown(self, grace=5.0):
         """For GUI exit: SIGTERM, wait up to `grace` seconds, then SIGKILL leftovers."""
         if not self.is_active():
+            self._close_master()
+            self._close_log()
             return
         self._timer.stop()
         self.stop()
@@ -656,15 +885,38 @@ class ProcessRunner(QObject):
             time.sleep(0.1)
         if self.is_active():
             kill_session(self.sid)
+        self._close_master()
+        self._close_log()
         self.process = None
         self.sid = None
 
     def _finish(self):
         self._timer.stop()
+        self._drain()
+        self._close_master()
+        self._close_log()
         self.process = None
         self.sid = None
         self.stopping = False
         self.changed.emit()
+
+    def _drain(self):
+        """Pick up output the program wrote just before it exited."""
+        while self._master is not None:
+            try:
+                data = os.read(self._master, 65536)
+            except (BlockingIOError, OSError):
+                break
+            if not data:
+                break
+            self._hist.append(data)
+            self._hist_size += len(data)
+            if self._log_fh is not None:
+                try:
+                    self._log_fh.write(self._stripper.feed(data).encode("utf-8", "replace"))
+                except (OSError, ValueError):
+                    pass
+            self.output.emit(data)
 
     def _poll(self):
         if self.sid is None:
@@ -679,6 +931,10 @@ class ProcessRunner(QObject):
         self._finish()
         if was_stopping:
             self._log(f"■ '{name}' stopped")
+        elif code in (-signal.SIGINT, 128 + signal.SIGINT):
+            self._log(f"■ '{name}' interrupted (Ctrl+C)")
+        elif code in (-signal.SIGTERM, 128 + signal.SIGTERM):
+            self._log(f"■ '{name}' terminated")
         elif code == 0:
             self._log(f"✓ '{name}' finished (exit code 0)")
         else:
@@ -701,7 +957,7 @@ class ProcessRunner(QObject):
     def _cap_log(self):
         try:
             if self.log_path and os.path.getsize(self.log_path) > LOG_CAP_BYTES:
-                os.truncate(self.log_path, 0)       # the child appends (O_APPEND), so it just keeps writing
+                os.truncate(self.log_path, 0)       # we append (O_APPEND), so writing just continues
         except OSError:
             pass
 
@@ -856,6 +1112,12 @@ class CommandButton(QFrame):
         status_row.setSpacing(6)
         status_row.addWidget(self.status_label, 1)
         if btn_type != "rough_goal":
+            term_btn = QPushButton("Terminal")
+            term_btn.setFixedHeight(22)
+            term_btn.setToolTip("Open this button's terminal: see the live output, type, press Ctrl+C")
+            term_btn.setStyleSheet("QPushButton{background:#2f3b4a;color:#cfe3ff;border:1px solid #46607f;border-radius:11px;padding:0 12px;font-size:10px;}QPushButton:hover{background:#3d5068;color:white;}")
+            term_btn.clicked.connect(self._open_terminal)
+            status_row.addWidget(term_btn)
             logs_btn = QPushButton("Logs")
             logs_btn.setFixedHeight(22)
             logs_btn.setToolTip("Open the live output / past runs of this button")
@@ -921,6 +1183,18 @@ class CommandButton(QFrame):
         color = {"idle": "#888", "running": "#4caf50", "stopping": "#e0a030"}[state]
         self.status_label.setStyleSheet(f"font-size:10px;font-weight:600;color:{color};")
         self.status_label.setText(text)
+
+    def _open_terminal(self):
+        dlg = getattr(self, "_term_dialog", None)
+        if dlg is not None:
+            try:
+                if dlg.isVisible():
+                    dlg.raise_(); dlg.activateWindow()
+                    return
+            except RuntimeError:            # underlying window already deleted
+                pass
+        self._term_dialog = TerminalDialog(self.window(), self._entry["name"], self.runner)
+        self._term_dialog.show()
 
     def _open_logs(self):
         dlg = getattr(self, "_log_dialog", None)
@@ -1088,8 +1362,29 @@ class CommandButton(QFrame):
             cmd = f"cd {ws} && source install/setup.bash && {raw}" if ws else raw
         else:
             cmd = self._entry["command"]
+        dups = find_running_duplicates(cmd)
+        if dups and not self._confirm_duplicates(dups):
+            self._log(f"✖ '{self._entry['name']}' not started: it already seems to be running "
+                      f"(PID {', '.join(str(d[0]) for d in dups)})")
+            return
         self._log(f"\n$ {cmd}")
         self.runner.start(cmd, self._entry["name"])
+
+    def _confirm_duplicates(self, dups):
+        lines = "\n".join(f"  PID {pid}  (running for {age})\n    {line[:110]}" for pid, age, line in dups[:5])
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Already running?")
+        box.setText(f"'{self._entry['name']}' looks like it is already running "
+                    f"({len(dups)} matching process{'es' if len(dups) != 1 else ''}).")
+        box.setInformativeText("Starting it again will create duplicate nodes (and usually errors).\n"
+                               "It may have been started by another button, a terminal, or an old GUI session.")
+        box.setDetailedText(lines)
+        cancel = box.addButton("Cancel", QMessageBox.RejectRole)
+        box.addButton("Start anyway", QMessageBox.AcceptRole)
+        box.setDefaultButton(cancel)
+        box.exec_()
+        return box.clickedButton() is not cancel
 
 
 # ---------------------------------------------------------------------------
@@ -1199,6 +1494,8 @@ class MainWindow(QMainWindow):
         self._button_widgets    = []
         self._rough_goal_publisher = None
         self._runners = {}      # button id -> ProcessRunner (survives list rebuilds)
+        self._dup_worker = None
+        self._last_dups = None
         self._setup_ui()
 
     def _setup_ui(self):
@@ -1314,8 +1611,33 @@ class MainWindow(QMainWindow):
     def _get_runner(self, entry):
         eid = entry.get("id")
         if eid not in self._runners:
-            self._runners[eid] = ProcessRunner(self._log)
+            runner = ProcessRunner(self._log)
+            runner.started.connect(self._schedule_dup_check)
+            self._runners[eid] = runner
         return self._runners[eid]
+
+    # ---- duplicate-node watch (the same node started from two places) ----
+    def _schedule_dup_check(self, _name):
+        for delay in DUP_CHECK_DELAYS_MS:
+            QTimer.singleShot(delay, self._run_dup_check)
+
+    def _run_dup_check(self):
+        if self._dup_worker is not None and self._dup_worker.isRunning():
+            return
+        if not any(r.is_active() for r in self._runners.values()):
+            return
+        self._dup_worker = NodeListWorker()
+        self._dup_worker.result.connect(self._on_dup_result)
+        self._dup_worker.start()
+
+    def _on_dup_result(self, dups):
+        key = tuple(dups) or None
+        if key and key != self._last_dups:
+            shown = ", ".join(f"{n} (×{c})" for n, c in dups[:6]) + (" …" if len(dups) > 6 else "")
+            self._log(f"⚠ Duplicate ROS node names: {shown}")
+            self._log("   The same node is probably running twice (two buttons, a terminal, or a "
+                      "leftover process). Find them with:  ros2 node list | sort | uniq -d")
+        self._last_dups = key
 
     def _log(self, msg):
         self.log_area.append(msg)
@@ -1406,6 +1728,15 @@ if __name__ == "__main__":
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(_args)
+    _lock_fd, _other = (None, 0)
+    if not os.environ.get("AUTOWARE_GUI_ALLOW_MULTIPLE"):
+        _lock_fd, _other = acquire_instance_lock()
+        if _lock_fd is None:
+            _msg = (f"The Autoware GUI is already running{f' (PID {_other})' if _other else ''}.\n\n"
+                    "Close it first: two GUIs can each start the same button and create duplicate nodes.")
+            print(_msg, file=sys.stderr)
+            QMessageBox.warning(None, "Already running", _msg)
+            sys.exit(1)
     window = MainWindow()
     window.show()
     sys.exit(app.exec_())
