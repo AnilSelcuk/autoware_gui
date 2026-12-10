@@ -5,6 +5,8 @@ import subprocess
 import os
 import shlex
 import signal
+import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -13,13 +15,14 @@ from PyQt5.QtWidgets import (
     QPushButton, QDialog, QLabel, QLineEdit, QTextEdit, QScrollArea,
     QFrame, QMessageBox, QSizePolicy, QComboBox, QStackedWidget,
     QListWidget, QListWidgetItem, QAbstractItemView, QProgressDialog,
-    QFileDialog
+    QFileDialog, QGridLayout
 )
-from PyQt5.QtCore import Qt, QPoint, QThread, pyqtSignal
+from PyQt5.QtCore import Qt, QPoint, QThread, QObject, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont, QCursor
 
 from map_picker_dialog import MapPickerDialog
 from rough_goal_publisher import RoughGoalPublisher
+from log_viewer import LogViewerDialog, new_run_log
 
 CONFIG_FILE = Path.home() / ".autoware_gui_buttons.json"
 SETTINGS_FILE = Path.home() / ".autoware_gui_settings.json"
@@ -86,6 +89,10 @@ STYLE_IDLE_REGULAR   = f"QPushButton{{background:#3a7bd5;color:white;{_PILL}}}QP
 STYLE_IDLE_PLANNING  = f"QPushButton{{background:#7a5fa0;color:white;{_PILL}}}QPushButton:hover{{background:#9a7fc0;}}"
 STYLE_IDLE_AUTOWARE  = f"QPushButton{{background:#1a7a6a;color:white;{_PILL}}}QPushButton:hover{{background:#2a9a8a;}}"
 STYLE_RUNNING        = f"QPushButton{{background:#b84040;color:white;{_PILL}}}QPushButton:hover{{background:#d05050;}}"
+STYLE_KILL           = f"QPushButton{{background:#3a1f1f;color:#ff8f8f;border:1px solid #b84040;border-radius:16px;padding:0 14px;font-weight:700;}}QPushButton:hover{{background:#c0392b;color:white;}}QPushButton:pressed{{background:#8e2a20;}}"
+STYLE_STOPPING       = f"QPushButton{{background:#b9741a;color:white;{_PILL}}}QPushButton:hover{{background:#d08a2a;}}"
+STYLE_START_GREEN    = f"QPushButton{{background:#2a7a2a;color:white;{_PILL}}}QPushButton:hover{{background:#3a9a3a;}}QPushButton:disabled{{background:#333;color:#666;}}"
+STYLE_STOP_RED       = f"QPushButton{{background:#993333;color:white;{_PILL}}}QPushButton:hover{{background:#bb4444;}}QPushButton:disabled{{background:#333;color:#666;}}"
 STYLE_ROUGH_GOAL_BTN = f"QPushButton{{background:#c23fae;color:white;{_PILL}}}QPushButton:hover{{background:#d24fbe;}}"
 
 IDLE_STYLES   = {"regular": STYLE_IDLE_REGULAR, "planning_sim": STYLE_IDLE_PLANNING, "autoware": STYLE_IDLE_AUTOWARE}
@@ -99,7 +106,10 @@ TYPE_LABELS   = {"regular": "REGULAR LAUNCH", "planning_sim": "PLANNING SIMULATO
 def load_buttons():
     if CONFIG_FILE.exists():
         with open(CONFIG_FILE, "r") as f:
-            return json.load(f)
+            data = json.load(f)
+        for b in data:                      # stable id: lets a running process outlive list rebuilds
+            b.setdefault("id", uuid.uuid4().hex)
+        return data
     return []
 
 
@@ -126,6 +136,67 @@ def build_bag_command(bag_path, bag_name, topics):
         return f"ros2 bag record -o {out} {topic_str}"
     else:
         return f"ros2 bag record -a -o {out}"
+
+
+# Button types that get a KILL button next to Run.
+KILL_TYPES = ("autoware",)
+
+
+def _proc_table():
+    """{pid: (ppid, pgrp, session_id, state)} for every process, read from /proc."""
+    table = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat") as f:
+                stat = f.read()
+            # the command name may contain spaces/parentheses -> split after the last ')'
+            rest = stat[stat.rindex(")") + 2:].split()
+            table[int(name)] = (int(rest[1]), int(rest[2]), int(rest[3]), rest[0])
+        except (OSError, ValueError, IndexError):
+            continue
+    return table
+
+
+def session_members(sid):
+    """{pid: pgrp} of the live (non-zombie) processes in session `sid`."""
+    return {pid: pgrp for pid, (_, pgrp, ssid, st) in _proc_table().items()
+            if ssid == sid and st != "Z"}
+
+
+def kill_session(sid):
+    """SIGKILL everything a launched button started: every process in session
+    `sid` (the button's shell is a session leader) plus all of their descendants,
+    including children that detached into their own session / process group.
+    Returns the number of processes killed. Never touches this GUI itself."""
+    me = os.getpid()
+    killed = set()
+    for _ in range(5):
+        table = _proc_table()
+        targets = {pid for pid, (_, _, ssid, st) in table.items() if ssid == sid and st != "Z"}
+        grew = True
+        while grew:                     # add descendants of everything found so far
+            grew = False
+            for pid, (ppid, _, _, st) in table.items():
+                if ppid in targets and pid not in targets and st != "Z":
+                    targets.add(pid)
+                    grew = True
+        targets -= {me, 1}
+        if not targets:
+            break
+        try:
+            os.killpg(sid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        for pid in targets:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed.add(pid)
+            except (ProcessLookupError, PermissionError):
+                pass
+        time.sleep(0.15)
+    return len(killed)
 
 
 def resolve_map_path(map_folder):
@@ -474,140 +545,396 @@ class DragHandle(QLabel):
 
 
 # ---------------------------------------------------------------------------
-# Command button row
+# Process runner. Lives outside the button widgets, so a running process keeps
+# being tracked when the button list is rebuilt after an add / edit / delete.
 # ---------------------------------------------------------------------------
 
+LOG_CAP_BYTES = 64 * 1024 * 1024
+
+
+class ProcessRunner(QObject):
+    """Runs one button's command in its own session and keeps tracking it until
+    every process of that session is gone (not just the starting shell)."""
+    changed = pyqtSignal()
+
+    def __init__(self, log_fn):
+        super().__init__()
+        self._log = log_fn
+        self.process = None
+        self.sid = None
+        self.stopping = False
+        self.name = ""
+        self.log_path = None
+        self._timer = QTimer(self)
+        self._timer.setInterval(700)
+        self._timer.timeout.connect(self._poll)
+
+    @property
+    def state(self):
+        if self.sid is None:
+            return "idle"
+        return "stopping" if self.stopping else "running"
+
+    def is_active(self):
+        """True while the shell OR anything it started (same session) is alive."""
+        if self.sid is None:
+            return False
+        if self.process is not None and self.process.poll() is None:
+            return True
+        return bool(session_members(self.sid))
+
+    def start(self, cmd, name):
+        if self.is_active():
+            self._log(f"'{name}' is already running")
+            return False
+        self.name = name
+        try:
+            self.log_path = new_run_log(name)               # ~/.autoware_gui_logs/<name>/<timestamp>.log
+            with open(self.log_path, "wb") as fh:           # header line
+                fh.write(f"===== {datetime.now():%Y-%m-%d %H:%M:%S}  $ {cmd}\n".encode())
+            with open(self.log_path, "ab") as fh:           # O_APPEND, so truncating the file later is safe
+                self.process = subprocess.Popen(
+                    ["bash", "-c", cmd], stdin=subprocess.DEVNULL,
+                    stdout=fh, stderr=subprocess.STDOUT, preexec_fn=os.setsid)
+        except Exception as e:
+            self.process = None
+            self._log(f"✗ Error: {e}")
+            return False
+        self.sid = self.process.pid          # setsid -> pid == session id == process group id
+        self.stopping = False
+        self._timer.start()
+        self._log(f"✓ '{name}' started (PID {self.process.pid}) — output: {self.log_path}")
+        self.changed.emit()
+        return True
+
+    def stop(self):
+        """Polite stop (SIGTERM). Call kill() / click again to force."""
+        if not self.is_active():
+            self._finish()
+            return
+        self.stopping = True
+        members = session_members(self.sid)
+        try:
+            os.killpg(self.sid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+        for pid, pgrp in members.items():          # anything that left the process group
+            if pgrp != self.sid and pid != os.getpid():
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        self._log(f"■ stopping '{self.name}'… (click again to force kill)")
+        self.changed.emit()
+
+    def kill(self):
+        """SIGKILL everything this button started."""
+        if self.sid is None:
+            self._log("✖ nothing to kill (not started from this GUI session)")
+            return
+        name = self.name
+        n = kill_session(self.sid)
+        if self.process is not None:
+            try:
+                self.process.wait(timeout=1)       # reap the shell
+            except Exception:
+                pass
+        self._finish()
+        if n:
+            self._log(f"✖ '{name}' KILLED — {n} process{'es' if n != 1 else ''} terminated (SIGKILL)")
+        else:
+            self._log(f"✖ '{name}': no running processes found")
+
+    def shutdown(self, grace=5.0):
+        """For GUI exit: SIGTERM, wait up to `grace` seconds, then SIGKILL leftovers."""
+        if not self.is_active():
+            return
+        self._timer.stop()
+        self.stop()
+        deadline = time.time() + grace
+        while time.time() < deadline and self.is_active():
+            time.sleep(0.1)
+        if self.is_active():
+            kill_session(self.sid)
+        self.process = None
+        self.sid = None
+
+    def _finish(self):
+        self._timer.stop()
+        self.process = None
+        self.sid = None
+        self.stopping = False
+        self.changed.emit()
+
+    def _poll(self):
+        if self.sid is None:
+            self._timer.stop()
+            return
+        if self.is_active():
+            self._cap_log()
+            return
+        code = self.process.returncode if self.process is not None else None
+        was_stopping, name = self.stopping, self.name
+        tail = "" if was_stopping else self._tail()
+        self._finish()
+        if was_stopping:
+            self._log(f"■ '{name}' stopped")
+        elif code == 0:
+            self._log(f"✓ '{name}' finished (exit code 0)")
+        else:
+            self._log(f"⚠ '{name}' exited on its own (exit code {code}). Full output: {self.log_path}")
+            if tail:
+                self._log(tail)
+
+    def _tail(self):
+        try:
+            with open(self.log_path, "rb") as f:
+                f.seek(0, 2)
+                size = f.tell()
+                f.seek(max(0, size - 4096))
+                lines = f.read().decode(errors="replace").splitlines()
+        except (OSError, TypeError):
+            return ""
+        lines = [l for l in lines if l.strip() and not l.startswith("=====")][-8:]
+        return "\n".join("   | " + l for l in lines)
+
+    def _cap_log(self):
+        try:
+            if self.log_path and os.path.getsize(self.log_path) > LOG_CAP_BYTES:
+                os.truncate(self.log_path, 0)       # the child appends (O_APPEND), so it just keeps writing
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Elided label (long paths / names are cut with an ellipsis, full text in tooltip)
+# ---------------------------------------------------------------------------
+
+class ElidedLabel(QLabel):
+    def __init__(self, text="", mode=Qt.ElideMiddle):
+        super().__init__()
+        self._full = text
+        self._mode = mode
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMinimumWidth(20)
+        self._apply()
+
+    def setText(self, text):
+        self._full = text
+        self._apply()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._apply()
+
+    def _apply(self):
+        self.setToolTip(self._full)
+        w = max(self.width() - 24, 20)
+        super().setText(self.fontMetrics().elidedText(self._full, self._mode, w))
+
+
+# ---------------------------------------------------------------------------
+# Button tile
+# ---------------------------------------------------------------------------
+
+TILE_MIN_W = 250
+TILE_SPACING = 12
+
+
 class CommandButton(QFrame):
-    def __init__(self, entry, on_edit, on_delete, on_map_changed, log_fn,
+    def __init__(self, entry, runner, on_edit, on_delete, on_map_changed, log_fn,
                  is_autoware_running_fn, get_rough_goal_publisher_fn=None):
         super().__init__()
         self._entry               = entry
-        self._process             = None
+        self.runner               = runner
         self._log                 = log_fn
         self._on_map_changed      = on_map_changed
         self._is_autoware_running = is_autoware_running_fn
         self._get_publisher       = get_rough_goal_publisher_fn
 
         btn_type = entry.get("type", "regular")
+        self._btn_type   = btn_type
         self._idle_style = IDLE_STYLES.get(btn_type, STYLE_IDLE_REGULAR)
         accent           = ACCENT_COLORS.get(btn_type, "#444")
 
         self.setFrameShape(QFrame.StyledPanel)
         self.setObjectName("card")
         self.setStyleSheet(
-            f"QFrame#card{{border:1px solid #3a3a3a;border-left:4px solid {accent};"
-            f"border-radius:10px;background:#262626;padding:2px;}}"
+            f"QFrame#card{{border:1px solid #3a3a3a;border-top:4px solid {accent};"
+            f"border-radius:12px;background:#262626;}}"
         )
+        self.setMinimumWidth(TILE_MIN_W)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(10, 10, 12, 10)
+        outer.setContentsMargins(12, 10, 12, 12)
         outer.setSpacing(8)
+        self._build_header(outer, btn_type, on_edit, on_delete)
+        self._build_body(outer, btn_type)
+        outer.addStretch()
+        self._build_footer(outer, btn_type)
 
-        if btn_type == "record_bag":
-            self._build_record_bag_ui(outer, on_edit, on_delete)
-        elif btn_type == "rough_goal":
-            self._build_rough_goal_ui(outer, on_edit, on_delete)
-        else:
-            self._build_standard_ui(outer, btn_type, on_edit, on_delete)
+        runner.changed.connect(self._refresh_ui)
+        self._refresh_ui()
 
-    # ---- shared helpers ----
+    # ---- helpers ----
     def _make_badge(self, btn_type):
         accent = ACCENT_COLORS.get(btn_type, "#444")
         badge = QLabel(TYPE_ICONS.get(btn_type, "⚙"))
-        badge.setFixedSize(40, 40)
+        badge.setFixedSize(32, 32)
         badge.setAlignment(Qt.AlignCenter)
-        badge.setStyleSheet(f"QLabel{{background:{accent};color:white;border-radius:20px;font-size:17px;}}")
+        badge.setStyleSheet(f"QLabel{{background:{accent};color:white;border-radius:16px;font-size:14px;}}")
         return badge
 
-    def _make_chip(self, text):
-        chip = QLabel(text)
-        chip.setStyleSheet("QLabel{background:#3a3a3a;color:#ccc;font-size:10px;border-radius:9px;padding:3px 10px;}")
-        return chip
-
-    def _make_icon_btn(self, icon, tip, slot):
+    def _make_icon_btn(self, icon, tip, slot, danger=False):
         b = QPushButton(icon)
-        b.setFixedSize(26, 26)
+        b.setFixedSize(22, 22)
         b.setToolTip(tip)
-        b.setStyleSheet("QPushButton{background:#3a3a3a;color:#ccc;border:none;border-radius:13px;font-size:10px;}QPushButton:hover{background:#555;}")
+        bg, hov = ("#5a2a2a", "#a33") if danger else ("#3a3a3a", "#555")
+        b.setStyleSheet(f"QPushButton{{background:{bg};color:#ddd;border:none;border-radius:11px;font-size:10px;}}QPushButton:hover{{background:{hov};}}")
         b.clicked.connect(slot)
         return b
 
-    def _make_title(self, btn_type):
-        box = QVBoxLayout(); box.setSpacing(0)
-        name = QLabel(self._entry["name"])
-        name.setFont(QFont("Sans", 11, QFont.Bold))
-        name.setStyleSheet("color:#f0f0f0;")
+    def _chip(self, outer, text, slot=None, tip=""):
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        chip = ElidedLabel(text)
+        chip.setStyleSheet("QLabel{background:#3a3a3a;color:#ccc;font-size:10px;border-radius:9px;padding:3px 10px;}")
+        row.addWidget(chip, 1)
+        if slot is not None:
+            row.addWidget(self._make_icon_btn("✎" if tip != "Topic Selection" else "☰", tip, slot))
+        outer.addLayout(row)
+        return chip
+
+    def _topic_summary(self, topics):
+        if not topics:
+            return "Topics:  all  (no filter)"
+        return f"Topics:  {len(topics)} selected"
+
+    # ---- layout ----
+    def _build_header(self, outer, btn_type, on_edit, on_delete):
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.handle = DragHandle()
+        row.addWidget(self.handle)
+        row.addWidget(self._make_badge(btn_type))
+        box = QVBoxLayout()
+        box.setSpacing(0)
+        name = ElidedLabel(self._entry["name"], Qt.ElideRight)
+        name.setStyleSheet("color:#f0f0f0;font-size:12px;font-weight:bold;")
         box.addWidget(name)
         sub = QLabel(TYPE_LABELS.get(btn_type, "LAUNCH"))
         sub.setStyleSheet(f"color:{ACCENT_COLORS.get(btn_type, '#888')};font-size:9px;font-weight:600;letter-spacing:1px;")
         box.addWidget(sub)
-        return box
-
-    def _chip_row(self, outer):
-        row = QHBoxLayout(); row.setSpacing(6)
-        row.addSpacing(50)
+        row.addLayout(box, 1)
+        row.addWidget(self._make_icon_btn("✎", "Edit", lambda: on_edit(self._entry)))
+        row.addWidget(self._make_icon_btn("✕", "Delete", lambda: on_delete(self._entry), danger=True))
         outer.addLayout(row)
-        return row
 
-    # ---- standard (regular / planning_sim / autoware) ----
-    def _build_standard_ui(self, outer, btn_type, on_edit, on_delete):
+    def _build_body(self, outer, btn_type):
         entry = self._entry
-        top_row = QHBoxLayout(); top_row.setSpacing(10)
-        self.handle = DragHandle()
-        top_row.addWidget(self.handle)
-        top_row.addWidget(self._make_badge(btn_type))
-        top_row.addLayout(self._make_title(btn_type))
-        top_row.addStretch()
-
-        self.run_btn = QPushButton("▶  Run")
-        self.run_btn.setFixedHeight(32)
-        self.run_btn.setMinimumWidth(90)
-        self.run_btn.setStyleSheet(self._idle_style)
-        self.run_btn.clicked.connect(self._toggle)
-        top_row.addWidget(self.run_btn)
-        self._add_edit_delete(top_row, on_edit, on_delete)
-        outer.addLayout(top_row)
-
         if btn_type == "regular":
-            row = self._chip_row(outer)
             ws = entry.get("workspace", "")
-            self.ws_label = self._make_chip(f"🗀 {ws if ws else 'no workspace set'}")
-            row.addWidget(self.ws_label)
-            row.addWidget(self._make_icon_btn("✎", "Change Workspace", self._change_workspace))
-            row.addStretch()
+            self.ws_label = self._chip(outer, f"🗀 {ws if ws else 'no workspace set'}",
+                                       self._change_workspace, "Change Workspace")
+            self._chip(outer, f"$ {entry.get('command', '')}")
+        elif btn_type in ("planning_sim", "autoware", "rough_goal"):
+            self.map_label = self._chip(outer, f"🗺 {entry.get('map_folder', '—')}",
+                                        self._change_map, "Change Map")
+        elif btn_type == "record_bag":
+            self.path_label = self._chip(outer, f"🗀 {entry.get('bag_path', 'no path set')}",
+                                         self._change_bag_path, "Change Path")
+            self.bag_name_label = self._chip(outer, f"🏷 {entry.get('bag_name', '') or 'no name set'}",
+                                             self._change_bag_name, "Change Name")
+            self.topic_label = self._chip(outer, self._topic_summary(entry.get("topics", [])),
+                                          self._select_topics, "Topic Selection")
 
-        if btn_type in ("planning_sim", "autoware"):
-            row = self._chip_row(outer)
-            self.map_label = self._make_chip(f"🗺 {entry.get('map_folder', '—')}")
-            row.addWidget(self.map_label)
-            row.addWidget(self._make_icon_btn("✎", "Change Map", self._change_map))
-            row.addStretch()
+    def _build_footer(self, outer, btn_type):
+        self.status_label = QLabel("")
+        self.status_label.setStyleSheet("font-size:10px;font-weight:600;color:#888;")
+        status_row = QHBoxLayout()
+        status_row.setSpacing(6)
+        status_row.addWidget(self.status_label, 1)
+        if btn_type != "rough_goal":
+            logs_btn = QPushButton("Logs")
+            logs_btn.setFixedHeight(22)
+            logs_btn.setToolTip("Open the live output / past runs of this button")
+            logs_btn.setStyleSheet("QPushButton{background:#333;color:#bbb;border:1px solid #4a4a4a;border-radius:11px;padding:0 12px;font-size:10px;}QPushButton:hover{background:#444;color:white;}")
+            logs_btn.clicked.connect(self._open_logs)
+            status_row.addWidget(logs_btn)
+        outer.addLayout(status_row)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        if btn_type == "record_bag":
+            self.start_btn = QPushButton("●  Start")
+            self.start_btn.setFixedHeight(34)
+            self.start_btn.setStyleSheet(STYLE_START_GREEN)
+            self.start_btn.clicked.connect(self._start)
+            row.addWidget(self.start_btn, 1)
+            self.stop_btn = QPushButton("■  Stop")
+            self.stop_btn.setFixedHeight(34)
+            self.stop_btn.setStyleSheet(STYLE_STOP_RED)
+            self.stop_btn.clicked.connect(self._stop_clicked)
+            row.addWidget(self.stop_btn, 1)
+        elif btn_type == "rough_goal":
+            self.open_map_btn = QPushButton("🗺  Open Map")
+            self.open_map_btn.setFixedHeight(34)
+            self.open_map_btn.setStyleSheet(STYLE_ROUGH_GOAL_BTN)
+            self.open_map_btn.clicked.connect(self._open_rough_goal_map)
+            row.addWidget(self.open_map_btn, 1)
+        else:
+            self.run_btn = QPushButton("▶  Run")
+            self.run_btn.setFixedHeight(34)
+            self.run_btn.setStyleSheet(self._idle_style)
+            self.run_btn.clicked.connect(self._toggle)
+            row.addWidget(self.run_btn, 1)
+            if btn_type in KILL_TYPES:
+                self.kill_btn = QPushButton("✖  KILL")
+                self.kill_btn.setFixedHeight(34)
+                self.kill_btn.setToolTip("Force-kill (SIGKILL) everything this button started, including leftover nodes")
+                self.kill_btn.setStyleSheet(STYLE_KILL)
+                self.kill_btn.clicked.connect(self.runner.kill)
+                row.addWidget(self.kill_btn)
+        outer.addLayout(row)
+
+    # ---- state -> UI ----
+    def _refresh_ui(self):
+        state = self.runner.state
+        if self._btn_type == "rough_goal":
+            return
+        if self._btn_type == "record_bag":
+            self.start_btn.setEnabled(state == "idle")
+            self.stop_btn.setEnabled(state != "idle")
+            self.stop_btn.setText("✖  Force stop" if state == "stopping" else "■  Stop")
+            text = {"idle": "", "running": "● Recording", "stopping": "● Stopping…"}[state]
+        else:
+            if state == "idle":
+                self.run_btn.setText("▶  Run")
+                self.run_btn.setStyleSheet(self._idle_style)
+            elif state == "running":
+                self.run_btn.setText("■  Stop")
+                self.run_btn.setStyleSheet(STYLE_RUNNING)
+            else:
+                self.run_btn.setText("✖  Force stop")
+                self.run_btn.setStyleSheet(STYLE_STOPPING)
+            text = {"idle": "", "running": "● Running", "stopping": "● Stopping…"}[state]
+        color = {"idle": "#888", "running": "#4caf50", "stopping": "#e0a030"}[state]
+        self.status_label.setStyleSheet(f"font-size:10px;font-weight:600;color:{color};")
+        self.status_label.setText(text)
+
+    def _open_logs(self):
+        dlg = getattr(self, "_log_dialog", None)
+        if dlg is not None:
+            try:
+                if dlg.isVisible():
+                    dlg.raise_(); dlg.activateWindow()
+                    return
+            except RuntimeError:            # underlying window already deleted
+                pass
+        self._log_dialog = LogViewerDialog(self.window(), self._entry["name"], self.runner)
+        self._log_dialog.show()
 
     # ---- rough goal map picker ----
-    def _build_rough_goal_ui(self, outer, on_edit, on_delete):
-        entry = self._entry
-        top_row = QHBoxLayout(); top_row.setSpacing(10)
-        self.handle = DragHandle()
-        top_row.addWidget(self.handle)
-        top_row.addWidget(self._make_badge("rough_goal"))
-        top_row.addLayout(self._make_title("rough_goal"))
-        top_row.addStretch()
-
-        self.open_map_btn = QPushButton("🗺  Open Map")
-        self.open_map_btn.setFixedHeight(32)
-        self.open_map_btn.setMinimumWidth(110)
-        self.open_map_btn.setStyleSheet(STYLE_ROUGH_GOAL_BTN)
-        self.open_map_btn.clicked.connect(self._open_rough_goal_map)
-        top_row.addWidget(self.open_map_btn)
-        self._add_edit_delete(top_row, on_edit, on_delete)
-        outer.addLayout(top_row)
-
-        row = self._chip_row(outer)
-        self.map_label = self._make_chip(f"🗺 {entry.get('map_folder', '—')}")
-        row.addWidget(self.map_label)
-        row.addWidget(self._make_icon_btn("✎", "Change Map", self._change_map))
-        row.addStretch()
-
     def _open_rough_goal_map(self):
         if self._is_autoware_running is not None and not self._is_autoware_running():
             QMessageBox.warning(self, "Autoware Not Running",
@@ -627,72 +954,6 @@ class CommandButton(QFrame):
             dlg.exec_()
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Couldn't open the map:\n{e}")
-
-    # ---- record bag ----
-    def _build_record_bag_ui(self, outer, on_edit, on_delete):
-        entry = self._entry
-        top_row = QHBoxLayout(); top_row.setSpacing(10)
-        self.handle = DragHandle()
-        top_row.addWidget(self.handle)
-        top_row.addWidget(self._make_badge("record_bag"))
-        top_row.addLayout(self._make_title("record_bag"))
-        top_row.addStretch()
-        self._add_edit_delete(top_row, on_edit, on_delete)
-        outer.addLayout(top_row)
-
-        row = self._chip_row(outer)
-        self.path_label = self._make_chip(f"🗀 {entry.get('bag_path', 'no path set')}")
-        row.addWidget(self.path_label)
-        row.addWidget(self._make_icon_btn("✎", "Change Path", self._change_bag_path))
-        self.bag_name_label = self._make_chip(f"🏷 {entry.get('bag_name', '') or 'no name set'}")
-        row.addWidget(self.bag_name_label)
-        row.addWidget(self._make_icon_btn("✎", "Change Name", self._change_bag_name))
-        self.topic_label = self._make_chip(self._topic_summary(entry.get("topics", [])))
-        row.addWidget(self.topic_label)
-        row.addWidget(self._make_icon_btn("☰", "Topic Selection", self._select_topics))
-        row.addStretch()
-
-        ctrl = QHBoxLayout(); ctrl.setSpacing(10)
-        ctrl.addSpacing(50)
-        self.rec_dot = QLabel("⏺")
-        self.rec_dot.setFixedSize(28, 28)
-        self.rec_dot.setAlignment(Qt.AlignCenter)
-        self.rec_dot.setStyleSheet("QLabel{background:#3a3a3a;color:#888;border-radius:14px;font-size:13px;}")
-        ctrl.addWidget(self.rec_dot)
-        self.rec_status = QLabel("Idle")
-        self.rec_status.setStyleSheet("color:#999;font-size:10px;")
-        ctrl.addWidget(self.rec_status)
-        ctrl.addStretch()
-
-        self.start_btn = QPushButton("●  Start Recording")
-        self.start_btn.setFixedHeight(32)
-        self.start_btn.setStyleSheet("QPushButton{background:#2a7a2a;color:white;border:none;border-radius:16px;padding:0 18px;font-weight:600;font-size:10px;}QPushButton:hover{background:#3a9a3a;}QPushButton:disabled{background:#333;color:#666;}")
-        self.start_btn.clicked.connect(self._start)
-        ctrl.addWidget(self.start_btn)
-        self.stop_btn = QPushButton("■  Stop")
-        self.stop_btn.setFixedHeight(32)
-        self.stop_btn.setEnabled(False)
-        self.stop_btn.setStyleSheet("QPushButton{background:#933;color:white;border:none;border-radius:16px;padding:0 18px;font-weight:600;font-size:10px;}QPushButton:hover{background:#b44;}QPushButton:disabled{background:#333;color:#666;}")
-        self.stop_btn.clicked.connect(self._stop)
-        ctrl.addWidget(self.stop_btn)
-        outer.addLayout(ctrl)
-
-    def _topic_summary(self, topics):
-        if not topics:
-            return "Topics:  all  (no filter)"
-        return f"Topics:  {len(topics)} selected"
-
-    def _add_edit_delete(self, row, on_edit, on_delete):
-        for icon, tip, slot, bg, hov in [
-            ("✏", "Edit",   lambda: on_edit(self._entry),   "#555", "#777"),
-            ("✕", "Delete", lambda: on_delete(self._entry), "#933", "#b44"),
-        ]:
-            b = QPushButton(icon)
-            b.setFixedSize(32, 36)
-            b.setToolTip(tip)
-            b.setStyleSheet(f"QPushButton{{background:{bg};color:white;border:none;border-radius:4px;}}QPushButton:hover{{background:{hov};}}")
-            b.clicked.connect(slot)
-            row.addWidget(b)
 
     # ---- workspace change ----
     def _change_workspace(self):
@@ -787,16 +1048,25 @@ class CommandButton(QFrame):
             self._on_map_changed()
             self._log(f"✓ Topic selection updated: {len(topics) if topics else 'all'} topic(s)")
 
-    # ---- process control (standard) ----
+    # ---- process control ----
     def _is_running(self):
-        return self._process is not None and self._process.poll() is None
+        return self.runner.is_active()
 
     def _toggle(self):
-        self._stop() if self._is_running() else self._start()
+        if self.runner.is_active():
+            self._stop_clicked()
+        else:
+            self._start()
+
+    def _stop_clicked(self):
+        """First click: polite SIGTERM. Click again while it is stopping: force kill."""
+        if self.runner.stopping:
+            self.runner.kill()
+        else:
+            self.runner.stop()
 
     def _start(self):
-        btn_type = self._entry.get("type")
-
+        btn_type = self._btn_type
         if btn_type == "record_bag":
             if not self._is_autoware_running():
                 QMessageBox.warning(self, "Autoware Not Running",
@@ -811,127 +1081,105 @@ class CommandButton(QFrame):
                 QMessageBox.warning(self, "No Bag Name", "Please set a bag name first.")
                 return
             os.makedirs(bag_path, exist_ok=True)
-            topics = self._entry.get("topics", [])
-            cmd = build_bag_command(bag_path, bag_name, topics)
+            cmd = build_bag_command(bag_path, bag_name, self._entry.get("topics", []))
         elif btn_type == "regular":
             ws  = self._entry.get("workspace", "").strip()
             raw = self._entry["command"]
-            if ws:
-                cmd = f"cd {ws} && source install/setup.bash && {raw}"
-            else:
-                cmd = raw
+            cmd = f"cd {ws} && source install/setup.bash && {raw}" if ws else raw
         else:
             cmd = self._entry["command"]
-
         self._log(f"\n$ {cmd}")
-        try:
-            self._process = subprocess.Popen(
-                ["bash", "-c", cmd],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                preexec_fn=os.setsid
-            )
-            name = self._entry["name"]
-            self._log(f"✓ '{name}' started (PID {self._process.pid})")
-
-            if btn_type == "record_bag":
-                self.start_btn.setEnabled(False)
-                self.stop_btn.setEnabled(True)
-            else:
-                self.run_btn.setText("■  Stop")
-                self.run_btn.setStyleSheet(STYLE_RUNNING)
-        except Exception as e:
-            self._log(f"✗ Error: {e}")
-
-    def _stop(self):
-        try:
-            os.killpg(os.getpgid(self._process.pid), signal.SIGTERM)
-            self._process = None
-            name = self._entry["name"]
-            self._log(f"■ '{name}' stopped")
-
-            if self._entry.get("type") == "record_bag":
-                self.start_btn.setEnabled(True)
-                self.stop_btn.setEnabled(False)
-            else:
-                self.run_btn.setText("▶  Run")
-                self.run_btn.setStyleSheet(self._idle_style)
-        except Exception as e:
-            self._log(f"✗ Error stopping: {e}")
-
-    def force_stop(self):
-        if self._is_running():
-            self._stop()
+        self.runner.start(cmd, self._entry["name"])
 
 
 # ---------------------------------------------------------------------------
-# Draggable button list
+# Tile grid (drag a tile by its handle to reorder)
 # ---------------------------------------------------------------------------
 
 class ButtonList(QWidget):
+    reordered = pyqtSignal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._layout = QVBoxLayout(self)
-        self._layout.setAlignment(Qt.AlignTop)
-        self._layout.setSpacing(8)
-        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setSpacing(TILE_SPACING)
+        self._widgets = []
+        self._hint = None
+        self._cols = 0
         self._drag_widget = None
+
+    def widgets(self):
+        return list(self._widgets)
+
+    def clear(self):
+        for w in self._widgets:
+            self._grid.removeWidget(w)
+            w.deleteLater()
+        self._widgets = []
+        if self._hint is not None:
+            self._grid.removeWidget(self._hint)
+            self._hint.deleteLater()
+            self._hint = None
+        self._cols = 0
+
+    def set_hint(self, text):
+        self._hint = QLabel(text)
+        self._hint.setAlignment(Qt.AlignCenter)
+        self._hint.setStyleSheet("color:#666; font-size:12px;")
+        self._grid.addWidget(self._hint, 0, 0)
 
     def add_widget(self, w):
         w.handle.installEventFilter(self)
-        self._layout.addWidget(w)
+        self._widgets.append(w)
+        self._reflow()
 
-    def clear(self):
-        while self._layout.count():
-            item = self._layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+    def _calc_cols(self):
+        avail = max(self.width(), TILE_MIN_W)
+        return max(1, (avail + TILE_SPACING) // (TILE_MIN_W + TILE_SPACING))
 
-    def widget_at_index(self, idx):
-        item = self._layout.itemAt(idx)
-        return item.widget() if item else None
+    def _reflow(self):
+        for w in self._widgets:
+            self._grid.removeWidget(w)
+        cols = self._calc_cols()
+        for c in range(max(cols, self._cols) + 1):
+            self._grid.setColumnStretch(c, 1 if c < cols else 0)
+        for r in range(len(self._widgets) + 2):
+            self._grid.setRowStretch(r, 0)
+        for i, w in enumerate(self._widgets):
+            self._grid.addWidget(w, i // cols, i % cols)
+        self._grid.setRowStretch((len(self._widgets) + cols - 1) // cols, 1)   # keep tiles top-aligned
+        self._cols = cols
+        self._grid.activate()
 
-    def index_of(self, w):
-        for i in range(self._layout.count()):
-            if self._layout.itemAt(i).widget() is w:
-                return i
-        return -1
-
-    def count(self):
-        return self._layout.count()
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self._widgets and self._calc_cols() != self._cols:
+            self._reflow()
 
     def eventFilter(self, obj, event):
         from PyQt5.QtCore import QEvent
         if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
-            btn = obj.parent()
-            while btn and not isinstance(btn, CommandButton):
-                btn = btn.parent()
-            if btn:
-                self._drag_widget = btn
+            tile = obj.parent()
+            while tile and not isinstance(tile, CommandButton):
+                tile = tile.parent()
+            if tile:
+                self._drag_widget = tile
                 return True
         elif event.type() == QEvent.MouseMove and self._drag_widget:
-            self._reorder_to(self.mapFromGlobal(event.globalPos()).y())
+            pos = self.mapFromGlobal(event.globalPos())
+            for i, w in enumerate(self._widgets):
+                if w is not self._drag_widget and w.geometry().contains(pos):
+                    self._widgets.remove(self._drag_widget)
+                    self._widgets.insert(i, self._drag_widget)
+                    self._reflow()
+                    break
             return True
         elif event.type() == QEvent.MouseButtonRelease and self._drag_widget:
             self._drag_widget = None
+            self.reordered.emit()
             return True
         return super().eventFilter(obj, event)
-
-    def _reorder_to(self, y):
-        target_idx = 0
-        for i in range(self._layout.count()):
-            w = self._layout.itemAt(i).widget()
-            if w is self._drag_widget:
-                continue
-            if y > w.geometry().center().y():
-                target_idx = i + 1
-            else:
-                break
-        cur_idx = self.index_of(self._drag_widget)
-        if cur_idx == target_idx or cur_idx == target_idx - 1:
-            return
-        self._layout.removeWidget(self._drag_widget)
-        insert_at = target_idx if target_idx <= cur_idx else target_idx - 1
-        self._layout.insertWidget(insert_at, self._drag_widget)
 
 
 # ---------------------------------------------------------------------------
@@ -950,6 +1198,7 @@ class MainWindow(QMainWindow):
         self.buttons_data       = load_buttons()
         self._button_widgets    = []
         self._rough_goal_publisher = None
+        self._runners = {}      # button id -> ProcessRunner (survives list rebuilds)
         self._setup_ui()
 
     def _setup_ui(self):
@@ -996,8 +1245,9 @@ class MainWindow(QMainWindow):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setStyleSheet("QScrollArea { border:none; }")
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.btn_list = ButtonList()
-        self.btn_list.mouseReleaseEvent = self._on_drag_end
+        self.btn_list.reordered.connect(self._on_reordered)
         scroll.setWidget(self.btn_list)
         main_layout.addWidget(scroll, stretch=2)
 
@@ -1039,8 +1289,8 @@ class MainWindow(QMainWindow):
             self._log(f"✓ Display scale set to {pct} — restart the GUI to apply.")
 
     def _restart_app(self):
-        for w in self._button_widgets:
-            w.force_stop()
+        for r in list(self._runners.values()):
+            r.shutdown()
         if self._rough_goal_publisher is not None:
             self._rough_goal_publisher.shutdown()
         os.execv(sys.executable, [sys.executable, os.path.abspath(sys.argv[0])] + RESTART_ARGS)
@@ -1057,14 +1307,15 @@ class MainWindow(QMainWindow):
             self._rough_goal_publisher.start()
         return self._rough_goal_publisher
 
-    def _on_drag_end(self, event):
-        new_order = []
-        for i in range(self.btn_list.count()):
-            w = self.btn_list.widget_at_index(i)
-            if isinstance(w, CommandButton):
-                new_order.append(w._entry)
-        self.buttons_data = new_order
+    def _on_reordered(self):
+        self.buttons_data = [w._entry for w in self.btn_list.widgets()]
         save_buttons(self.buttons_data)
+
+    def _get_runner(self, entry):
+        eid = entry.get("id")
+        if eid not in self._runners:
+            self._runners[eid] = ProcessRunner(self._log)
+        return self._runners[eid]
 
     def _log(self, msg):
         self.log_area.append(msg)
@@ -1074,15 +1325,13 @@ class MainWindow(QMainWindow):
         self.btn_list.clear()
 
         if not self.buttons_data:
-            hint = QLabel("No buttons yet. Click '+ Add Button' to get started.")
-            hint.setAlignment(Qt.AlignCenter)
-            hint.setStyleSheet("color:#666; font-size:12px;")
-            self.btn_list._layout.addWidget(hint)
+            self.btn_list.set_hint("No buttons yet. Click '+ Add Button' to get started.")
             return
 
         for entry in self.buttons_data:
             widget = CommandButton(
                 entry,
+                runner=self._get_runner(entry),
                 on_edit=self.edit_button,
                 on_delete=self.delete_button,
                 on_map_changed=lambda: save_buttons(self.buttons_data),
@@ -1103,6 +1352,7 @@ class MainWindow(QMainWindow):
             if entry["type"] == "regular" and not entry.get("command"):
                 QMessageBox.warning(self, "Error", "Command cannot be empty.")
                 return
+            entry["id"] = uuid.uuid4().hex
             self.buttons_data.append(entry)
             save_buttons(self.buttons_data)
             self._rebuild_buttons()
@@ -1120,23 +1370,30 @@ class MainWindow(QMainWindow):
             # preserve topics when editing a record_bag
             if new_entry["type"] == "record_bag" and entry.get("type") == "record_bag":
                 new_entry["topics"] = entry.get("topics", [])
+            new_entry["id"] = entry.get("id") or uuid.uuid4().hex      # keep the running process attached
             self.buttons_data[idx] = new_entry
             save_buttons(self.buttons_data)
             self._rebuild_buttons()
 
     def delete_button(self, entry):
+        runner = self._runners.get(entry.get("id"))
+        if runner is not None and runner.is_active():
+            QMessageBox.warning(self, "Still running",
+                f"'{entry['name']}' is still running. Stop it before deleting the button.")
+            return
         reply = QMessageBox.question(
             self, "Delete", f"Are you sure you want to delete '{entry['name']}'?",
             QMessageBox.Yes | QMessageBox.No
         )
         if reply == QMessageBox.Yes:
             self.buttons_data = [b for b in self.buttons_data if b is not entry]
+            self._runners.pop(entry.get("id"), None)
             save_buttons(self.buttons_data)
             self._rebuild_buttons()
 
     def closeEvent(self, event):
-        for w in self._button_widgets:
-            w.force_stop()
+        for r in list(self._runners.values()):
+            r.shutdown()
         if self._rough_goal_publisher is not None:
             self._rough_goal_publisher.shutdown()
         event.accept()
